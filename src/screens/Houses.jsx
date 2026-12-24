@@ -1,13 +1,14 @@
 import { useState } from 'react'
 import { motion } from 'framer-motion'
 import { Plus, ArrowLeft, Pencil, Trash2, UserPlus, MapPin, Users } from 'lucide-react'
-import { addHouse, updateHouse, deleteHouse, periodOf, today, monthlyDue } from '../store'
+import { addHouse, updateHouse, deleteHouse, periodOf, today, monthSum } from '../store'
 import { inr } from '../reminders'
 import { Field, Sheet, Empty, listParent, listItem, useToast, ease } from '../ui'
 import { go } from '../router'
 import { useOwner, RentRow } from './Owner'
 import { TenantFormSheet } from './TenantSheet'
 import { ImportButton } from './Import'
+import { BedMap, bedNumbers } from './Beds'
 
 export function HouseArt({ hue, id, big }) {
   return (
@@ -28,18 +29,19 @@ export function HouseArt({ hue, id, big }) {
   )
 }
 
-function houseNumbers(h, tenants, states, payments) {
+function houseNumbers(h, { tenants, states, payments, charges, rooms }) {
   const cur = periodOf(today())
   const live = tenants.filter((t) => t.houseId === h.id && t.active)
   const ids = new Set(live.map((t) => t.id))
-  const expected = live.reduce((a, t) => a + monthlyDue(t), 0)
+  const expected = live.reduce((a, t) => a + monthSum(t, cur, [], charges.filter((c) => c.tenantId === t.id)).charge, 0)
   const collected = payments.filter((p) => ids.has(p.tenantId) && p.period === cur).reduce((a, p) => a + p.amount, 0)
   const late = live.filter((t) => states[t.id].status === 'overdue').length
-  return { live, expected, collected, late }
+  return { live, expected, collected, late, beds: bedNumbers(rooms, tenants, h.id) }
 }
 
 export function Houses() {
-  const { houses, tenants, states, payments } = useOwner()
+  const all = useOwner()
+  const { houses } = all
   const [adding, setAdding] = useState(false)
   return (
     <>
@@ -63,7 +65,7 @@ export function Houses() {
       ) : (
         <motion.div className="house-grid" variants={listParent} initial="initial" animate="animate">
           {houses.map((h) => {
-            const n = houseNumbers(h, tenants, states, payments)
+            const n = houseNumbers(h, all)
             const pct = n.expected ? n.collected / n.expected : 0
             return (
               <motion.button key={h.id} variants={listItem} className="house-card" onClick={() => go('o/house/' + h.id)} whileHover={{ y: -4 }} whileTap={{ scale: 0.98 }}>
@@ -73,6 +75,7 @@ export function Houses() {
                   <p className="muted small">{h.address || 'No address'}</p>
                   <div className="house-meta">
                     <span><Users size={14} /> {n.live.length} resident{n.live.length === 1 ? '' : 's'}</span>
+                    {n.beds.total > 0 && <span className={'chip ' + (n.beds.free ? 'ok' : 'muted')}><i />{n.beds.free ? `${n.beds.free} free bed${n.beds.free === 1 ? '' : 's'}` : 'Full'}</span>}
                     {n.late > 0 && <span className="chip danger"><i />{n.late} late</span>}
                   </div>
                   <div className="bar">
@@ -124,17 +127,18 @@ function HouseFormSheet({ open, onClose, house }) {
 }
 
 export function HouseDetail({ id }) {
-  const { houses, tenants, states, payments } = useOwner()
+  const all = useOwner()
+  const { houses, tenants, states } = all
   const toast = useToast()
   const [editing, setEditing] = useState(false)
-  const [adding, setAdding] = useState(false)
+  const [adding, setAdding] = useState(null) // null, or the bed to start with
   const h = houses.find((x) => x.id === id)
   if (!h) {
     return (
       <Empty title="House not found" action={<button className="btn" onClick={() => go('o/houses')}>Back to houses</button>} />
     )
   }
-  const n = houseNumbers(h, tenants, states, payments)
+  const n = houseNumbers(h, all)
   const residents = tenants.filter((t) => t.houseId === h.id && t.active)
   const ORDER = { overdue: 0, today: 1, soon: 2, scheduled: 3, paid: 4 }
   residents.sort((a, b) => ORDER[states[a.id].status] - ORDER[states[b.id].status] || String(a.room).localeCompare(String(b.room), undefined, { numeric: true }))
@@ -151,7 +155,7 @@ export function HouseDetail({ id }) {
           {h.address && <p className="muted"><MapPin size={14} /> {h.address}</p>}
           <div className="hero-nums">
             <div><strong>{n.live.length}</strong><small>Residents</small></div>
-            <div><strong>{inr(n.expected)}</strong><small>Monthly rent</small></div>
+            <div><strong>{inr(n.expected)}</strong><small>Due this month</small></div>
             <div><strong>{inr(n.collected)}</strong><small>Collected</small></div>
           </div>
           <div className="btn-row">
@@ -174,12 +178,14 @@ export function HouseDetail({ id }) {
         </div>
       </section>
 
+      <BedMap house={h} onAdd={setAdding} />
+
       <section className="block">
         <div className="block-head">
           <h2><Users size={18} /> Residents</h2>
           <div className="btn-row">
             <ImportButton houseId={h.id} />
-            <button className="btn sm primary" onClick={() => setAdding(true)}><UserPlus size={14} /> Add resident</button>
+            <button className="btn sm primary" onClick={() => setAdding({})}><UserPlus size={14} /> Add resident</button>
           </div>
         </div>
         {residents.length === 0 ? (
@@ -194,7 +200,7 @@ export function HouseDetail({ id }) {
       </section>
 
       <HouseFormSheet open={editing} onClose={() => setEditing(false)} house={h} />
-      <TenantFormSheet open={adding} onClose={() => setAdding(false)} houseId={h.id} />
+      <TenantFormSheet open={!!adding} onClose={() => setAdding(null)} houseId={h.id} start={adding} />
     </>
   )
 }
