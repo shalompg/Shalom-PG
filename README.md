@@ -60,6 +60,23 @@ problems are shown row by row, and good rows are added in one go (with Undo). Pe
 are detected by mobile number, so re-importing a fixed sheet won't create duplicates.
 Photos and ID proofs are added per person afterwards.
 
+## Part payments, extra charges and rent changes
+
+- **Part payments:** record whatever was received. It clears the oldest month first and the rest stays due.
+  Choose *Don't collect* to let the remainder go, or pay more to record an advance.
+- **Extra charges:** open a resident → **Add charge** (electricity, a lost key…). One-time maintenance is added
+  once, from move-in.
+- **Rent changes:** when you edit the rent, choose the month it starts from. Earlier months keep the old rent.
+- **Moving out:** **Move out** works out deposit − unpaid rent − deductions, records the refund and frees the bed.
+- **Short payments:** in Residents, this filter lists months that were closed with less than the full amount.
+
+The rules live in `src/rent.js` and are covered by `npm test`.
+
+## Beds
+
+Open a house → **Set up rooms**. The app suggests rooms from what was typed for each resident; check the number of
+beds, add empty rooms, and save. Tap a free bed to add someone. Two people can't be given the same bed.
+
 ## Two (or more) owners
 
 Each owner signs in with their own account. The database enforces separation (row-level security):
@@ -85,6 +102,7 @@ tested with two accounts: neither could read, edit, delete, move or upload into 
 ```bash
 npm install
 npm run dev
+npm test        # money and bed rules
 ```
 
 - `.env.production` holds the Supabase URL + publishable key used for the live site (safe to commit).

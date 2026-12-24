@@ -7,6 +7,13 @@
 //  • Local  — no keys: everything is stored in this browser (great for trying the app out).
 import { useSyncExternalStore } from 'react'
 import { createClient } from '@supabase/supabase-js'
+import {
+  isoDay, today, periodOf, nextPeriod, dueDateFor, monthlyDue, billableMonths, changeRate, unpaidMonths, suggestRooms, allocate, settlement, bedLabel, parseRoom,
+} from './rent'
+
+export {
+  isoDay, today, periodOf, nextPeriod, dueDateFor, monthlyDue, billableMonths, rentState, rateFor, monthSum, allocate, settlement, bedLabel, bedsOf, suggestRooms,
+} from './rent'
 
 const SB_URL = import.meta.env.VITE_SUPABASE_URL
 const SB_KEY = import.meta.env.VITE_SUPABASE_ANON_KEY
@@ -16,7 +23,7 @@ const BUCKET = 'documents'
 
 const KEY = 'shalompg:v1'
 const SKEY = 'shalompg:session'
-const EMPTY = { owners: [], houses: [], tenants: [], payments: [], reminders: [] }
+const EMPTY = { owners: [], houses: [], tenants: [], payments: [], reminders: [], charges: [], rooms: [] }
 
 const readLocal = () => {
   if (cloud) return { ...EMPTY }
@@ -133,8 +140,6 @@ async function hash(text) {
   const buf = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(text))
   return [...new Uint8Array(buf)].map((b) => b.toString(16).padStart(2, '0')).join('')
 }
-const pad = (n) => String(n).padStart(2, '0')
-export const isoDay = (d) => `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}`
 
 /* ---------- cloud row mapping ---------- */
 const ownerFrom = (r) => ({
@@ -153,13 +158,15 @@ const tenantFrom = (r) => ({
   joinedOn: r.joined_on, photoPath: r.photo_path || '', photo: '', idType: r.id_type || 'Aadhaar',
   idDocPath: r.id_doc_path || '', idDoc: r.id_doc_path ? { name: r.id_doc_name || 'ID proof', type: r.id_doc_type || 'image/jpeg', data: '' } : null,
   emergencyName: r.emergency_name || '', emergencyPhone: r.emergency_phone || '', channel: r.channel || 'whatsapp',
-  notes: r.notes || '', status: r.status, active: r.active, movedOutOn: r.moved_out_on, createdAt: new Date(r.created_at).getTime(),
+  notes: r.notes || '', status: r.status, active: r.active, movedOutOn: r.moved_out_on,
+  rates: r.rates || [], roomId: r.room_id || null, bed: r.bed || null, leavingOn: r.leaving_on || '', settledOn: r.settled_on || null, settlement: r.settlement || null, createdAt: new Date(r.created_at).getTime(),
 })
 const TENANT_COLS = {
   houseId: 'house_id', name: 'name', phone: 'phone', email: 'email', occupation: 'occupation', room: 'room', rent: 'rent',
   deposit: 'deposit', dueDay: 'due_day', maintenance: 'maintenance', maintenanceMonthly: 'maintenance_monthly', joinedOn: 'joined_on', idType: 'id_type', emergencyName: 'emergency_name',
   emergencyPhone: 'emergency_phone', channel: 'channel', notes: 'notes', status: 'status', active: 'active', movedOutOn: 'moved_out_on',
   photoPath: 'photo_path', idDocPath: 'id_doc_path',
+  rates: 'rates', roomId: 'room_id', bed: 'bed', leavingOn: 'leaving_on', settledOn: 'settled_on', settlement: 'settlement',
 }
 function tenantTo(patch) {
   const row = {}
@@ -170,7 +177,11 @@ function tenantTo(patch) {
   }
   return row
 }
-const payFrom = (r) => ({ id: r.id, tenantId: r.tenant_id, ownerId: r.owner_id, period: r.period, amount: r.amount, method: r.method, paidOn: r.paid_on, at: new Date(r.created_at).getTime() })
+const payFrom = (r) => ({ id: r.id, tenantId: r.tenant_id, ownerId: r.owner_id, period: r.period, amount: r.amount, waived: r.waived || 0, method: r.method, paidOn: r.paid_on, at: new Date(r.created_at).getTime() })
+const chargeFrom = (r) => ({ id: r.id, tenantId: r.tenant_id, ownerId: r.owner_id, label: r.label, amount: r.amount, dueOn: r.due_on })
+const chargeTo = (c) => ({ id: c.id, tenant_id: c.tenantId, owner_id: c.ownerId, label: c.label, amount: c.amount, due_on: c.dueOn })
+const roomFrom = (r) => ({ id: r.id, ownerId: r.owner_id, houseId: r.house_id, name: r.name, beds: r.beds })
+const roomTo = (r) => ({ id: r.id, owner_id: r.ownerId, house_id: r.houseId, name: r.name, beds: r.beds })
 const remFrom = (r) => ({ id: r.id, tenantId: r.tenant_id, period: r.period, channel: r.channel, at: new Date(r.created_at).getTime() })
 
 /* ---------- cloud files ---------- */
@@ -221,17 +232,19 @@ export function refresh() {
   return refreshing
 }
 async function loadOwner() {
-  const [o, h, t, p, r] = await Promise.all([
+  const [o, h, t, p, r, c, rm] = await Promise.all([
     sb.from('owners').select('*').eq('id', session.id).single(),
     sb.from('houses').select('*').order('created_at'),
     sb.from('tenants').select('*').order('created_at'),
     sb.from('payments').select('*'),
     sb.from('reminders').select('*').order('created_at', { ascending: false }).limit(500),
+    sb.from('charges').select('*'),
+    sb.from('rooms').select('*'),
   ])
   const tenants = await signFiles(must(t).map(tenantFrom))
   db = {
     owners: [ownerFrom(must(o))], houses: must(h).map(houseFrom), tenants,
-    payments: must(p).map(payFrom), reminders: must(r).map(remFrom),
+    payments: must(p).map(payFrom), reminders: must(r).map(remFrom), charges: must(c).map(chargeFrom), rooms: must(rm).map(roomFrom),
   }
   emit()
 }
@@ -341,15 +354,66 @@ export function updateHouse(id, patch) {
 }
 export function deleteHouse(id) {
   if (db.tenants.some((t) => t.houseId === id && t.active)) throw new Error('Move residents out of this house before deleting it.')
-  patchCol('houses', (a) => a.filter((h) => h.id !== id))
+  commit({ ...db, houses: db.houses.filter((h) => h.id !== id), rooms: db.rooms.filter((r) => r.houseId !== id) })
   remote(() => sb.from('houses').delete().eq('id', id))
 }
+
+/* ---------- rooms and beds ---------- */
+const roomKey = (n) => String(n || '').toLowerCase().replace(/\s+/g, '')
+/** Add rooms to a house: [{name, beds}]. Names already used in that house are refused. */
+export async function addRooms(houseId, list) {
+  const h = db.houses.find((x) => x.id === houseId)
+  const used = new Set(db.rooms.filter((r) => r.houseId === houseId).map((r) => roomKey(r.name)))
+  const rooms = list.map((x) => {
+    const name = text(x.name, 30)
+    const beds = Math.round(Number(x.beds))
+    if (!name) throw new Error('Every room needs a name or number.')
+    if (!(beds >= 1 && beds <= 30)) throw new Error(`Room ${name}: beds must be between 1 and 30.`)
+    if (used.has(roomKey(name))) throw new Error(`Room ${name} is already in ${h.name}.`)
+    used.add(roomKey(name))
+    return { id: uid(), ownerId: h.ownerId, houseId, name, beds }
+  })
+  if (cloud) must(await sb.from('rooms').insert(rooms.map(roomTo)))
+  patchCol('rooms', (a) => [...a, ...rooms])
+  return rooms
+}
+export async function updateRoom(id, { name, beds }) {
+  const room = db.rooms.find((r) => r.id === id)
+  const next = { ...room, name: text(name, 30), beds: Math.round(Number(beds)) }
+  if (!next.name) throw new Error('Give the room a name or number.')
+  if (!(next.beds >= 1 && next.beds <= 30)) throw new Error('Beds must be between 1 and 30.')
+  if (db.rooms.some((r) => r.id !== id && r.houseId === room.houseId && roomKey(r.name) === roomKey(next.name))) throw new Error(`Room ${next.name} already exists.`)
+  const people = db.tenants.filter((t) => t.active && t.roomId === id)
+  const outside = people.find((t) => t.bed > next.beds)
+  if (outside) throw new Error(`${outside.name} is in bed ${bedLabel(room, outside.bed)}. Move them first.`)
+  if (cloud) must(await sb.from('rooms').update({ name: next.name, beds: next.beds }).eq('id', id))
+  patchCol('rooms', (a) => a.map((r) => (r.id === id ? next : r)))
+  for (const t of people) if (t.room !== bedLabel(next, t.bed)) updateTenant(t.id, { room: bedLabel(next, t.bed) })
+}
+export async function deleteRoom(id) {
+  if (db.tenants.some((t) => t.active && t.roomId === id)) throw new Error('Someone is staying in this room. Move them first.')
+  if (cloud) must(await sb.from('rooms').delete().eq('id', id))
+  patchCol('rooms', (a) => a.filter((r) => r.id !== id))
+}
+/** Fill in the room text from the chosen bed, and refuse a bed that is already taken. */
+function placeInBed(t) {
+  const room = t.roomId && db.rooms.find((r) => r.id === t.roomId)
+  if (!room || room.houseId !== t.houseId || !t.active) return { ...t, roomId: null, bed: null }
+  const bed = Number(t.bed)
+  if (!(bed >= 1 && bed <= room.beds)) throw new Error('Choose a bed in that room.')
+  const other = db.tenants.find((x) => x.id !== t.id && x.active && x.roomId === room.id && x.bed === bed)
+  if (other) throw new Error(`Bed ${bedLabel(room, bed)} is taken by ${other.name}.`)
+  return { ...t, bed, room: bedLabel(room, bed) }
+}
+/** Put a resident in a bed (or, with no room, out of the bed map). */
+export const assignBed = (id, roomId, bed) => updateTenant(id, { roomId: roomId || null, bed: roomId ? bed : null })
 
 /* ---------- tenants ---------- */
 const blankTenant = {
   name: '', phone: '', email: '', occupation: '', room: '', rent: 0, deposit: 0, dueDay: 5, maintenance: 0, maintenanceMonthly: false,
   joinedOn: isoDay(new Date()), photo: '', idType: 'Aadhaar', idDoc: null,
   emergencyName: '', emergencyPhone: '', channel: 'whatsapp', notes: '',
+  rates: [], roomId: null, bed: null, leavingOn: '', settledOn: null, settlement: null,
 }
 // Strip invisible control characters and cap length on free text.
 const text = (v, max) => String(v ?? '').replace(/[\u0000-\u0009\u000b-\u001f\u007f]/g, ' ').trim().slice(0, max)
@@ -393,30 +457,20 @@ const assertTenant = (t) => {
 }
 
 /* ---------- residents who joined a while back ---------- */
-/** Billable months for a resident from move-in up to (and including) `upTo` ('YYYY-MM'). */
-export function billableMonths(t, upTo) {
-  if (!t?.joinedOn || !upTo) return []
-  const joined = new Date(t.joinedOn + 'T00:00:00')
-  const out = []
-  let p = periodOf(joined)
-  for (let guard = 0; p <= upTo && guard < 600; guard++) {
-    if (dueDateFor(t, p) >= joined) out.push(p)
-    p = nextPeriod(p)
-  }
-  return out
-}
 /** Payment rows that settle every unpaid month up to `upTo` ("paid before the app"). */
 function backfillRows(t, upTo) {
   if (!upTo) return []
-  const paid = new Set(db.payments.filter((p) => p.tenantId === t.id).map((p) => p.period))
-  return billableMonths(t, upTo)
-    .filter((p) => !paid.has(p))
-    .map((period) => {
-      const due = dueDateFor(t, period)
-      return { id: uid(), tenantId: t.id, ownerId: t.ownerId, period, amount: monthlyDue(t), method: 'Paid earlier', paidOn: isoDay(due), at: due.getTime() }
-    })
+  const mine = db.payments.filter((p) => p.tenantId === t.id)
+  const extra = db.charges.filter((c) => c.tenantId === t.id)
+  const owed = Object.fromEntries(unpaidMonths(t, mine, extra).map((m) => [m.period, m.balance]))
+  // A month not due yet (e.g. rent due on the 28th, marked paid on the 5th) is settled in full too.
+  for (const p of billableMonths(t, upTo)) if (!(p in owed) && !mine.some((x) => x.period === p)) owed[p] = monthlyDue(t)
+  return Object.keys(owed).filter((p) => p <= upTo).sort().map((period) => {
+    const due = dueDateFor(t, period)
+    return { id: uid(), tenantId: t.id, ownerId: t.ownerId, period, amount: owed[period], waived: 0, method: 'Paid earlier', paidOn: isoDay(due), at: due.getTime() }
+  })
 }
-const payTo = (p) => ({ id: p.id, tenant_id: p.tenantId, owner_id: p.ownerId, period: p.period, amount: p.amount, method: p.method, paid_on: p.paidOn })
+const payTo = (p) => ({ id: p.id, tenant_id: p.tenantId, owner_id: p.ownerId, period: p.period, amount: p.amount, waived: p.waived || 0, method: p.method, paid_on: p.paidOn })
 const isPeriod = (v) => typeof v === 'string' && /^\d{4}-(0[1-9]|1[0-2])$/.test(v)
 
 /** Mark every unpaid month up to `upTo` as paid, in one go. Returns the payments created (for undo). */
@@ -425,23 +479,32 @@ export async function settleUpTo(tenantId, upTo) {
   if (!t || !isPeriod(upTo)) return []
   const rows = backfillRows(t, upTo)
   if (!rows.length) return []
-  if (cloud) must(await sb.from('payments').upsert(rows.map(payTo), { onConflict: 'tenant_id,period' }))
+  if (cloud) must(await sb.from('payments').insert(rows.map(payTo)))
   patchCol('payments', (a) => [...a, ...rows])
   return rows
 }
 
+/** One-time maintenance is owed from move-in, unless they joined a while back and have paid already. */
+const joiningCharges = (t, paidUpTo) =>
+  !t.maintenanceMonthly && t.maintenance > 0 && !isPeriod(paidUpTo)
+    ? [{ id: uid(), tenantId: t.id, ownerId: t.ownerId, label: 'Maintenance (one-time)', amount: t.maintenance, dueOn: t.joinedOn }]
+    : []
+
 /** Add one resident. `paidUpTo` ('YYYY-MM', optional) marks earlier months as already paid. */
 export function addTenant(ownerId, houseId, data, paidUpTo) {
-  const t = clean({ ...blankTenant, ...data, id: uid(), ownerId, houseId, status: 'approved', active: true, createdAt: Date.now() })
+  let t = clean({ ...blankTenant, ...data, id: uid(), ownerId, houseId, status: 'approved', active: true, createdAt: Date.now() })
   delete t.paidUpTo
   assertTenant(t)
+  t = placeInBed(t)
+  const extra = joiningCharges(t, paidUpTo)
   const pays = isPeriod(paidUpTo) ? backfillRows(t, paidUpTo) : []
-  commit({ ...db, tenants: [...db.tenants, t], payments: [...db.payments, ...pays] })
+  commit({ ...db, tenants: [...db.tenants, t], payments: [...db.payments, ...pays], charges: [...db.charges, ...extra] })
   remote(async () => {
     const withFiles = await uploadFiles(ownerId, t.id, t)
     const res = await sb.from('tenants').insert({ id: t.id, owner_id: ownerId, ...tenantTo(withFiles) })
-    if (res.error || !pays.length) return res
-    return sb.from('payments').insert(pays.map(payTo))
+    if (res.error) return res
+    if (extra.length) must(await sb.from('charges').insert(extra.map(chargeTo)))
+    return pays.length ? sb.from('payments').insert(pays.map(payTo)) : res
   })
   return t
 }
@@ -455,30 +518,61 @@ export async function addTenants(ownerId, houseId, rows) {
   const mine = new Set(db.houses.filter((h) => h.ownerId === ownerId).map((h) => h.id))
   const list = []
   const pays = []
+  const extra = []
+  const taken = new Set(db.tenants.filter((t) => t.active && t.roomId).map((t) => t.roomId + ':' + t.bed))
   for (const { paidUpTo, ...data } of rows) {
     const hid = data.houseId || houseId
     if (!mine.has(hid)) throw new Error(`Choose a house for ${data.name || 'every row'}.`)
     const t = clean({ ...blankTenant, ...data, id: uid(), ownerId, houseId: hid, status: 'approved', active: true, createdAt: Date.now() })
     assertTenant(t)
+    // If this house already has a bed map and the typed room matches a free bed, use it.
+    const typed = parseRoom(t.room)
+    const room = typed && db.rooms.find((x) => x.houseId === hid && roomKey(x.name) === roomKey(typed.name))
+    if (room) {
+      const free = Array.from({ length: room.beds }, (_, i) => i + 1).filter((b) => !taken.has(room.id + ':' + b))
+      const bed = typed.bed ? free.find((b) => b === typed.bed) : free[0]
+      if (bed) {
+        taken.add(room.id + ':' + bed)
+        Object.assign(t, { roomId: room.id, bed, room: bedLabel(room, bed) })
+      }
+    }
     list.push(t)
+    extra.push(...joiningCharges(t, paidUpTo))
     if (isPeriod(paidUpTo)) pays.push(...backfillRows(t, paidUpTo))
   }
   if (cloud) {
     // All-or-nothing for the residents; their earlier payments follow in one more request.
     must(await sb.from('tenants').insert(list.map((t) => ({ id: t.id, owner_id: ownerId, ...tenantTo(t) }))))
+    if (extra.length) must(await sb.from('charges').insert(extra.map(chargeTo)))
     if (pays.length) must(await sb.from('payments').insert(pays.map(payTo)))
   }
-  commit({ ...db, tenants: [...db.tenants, ...list], payments: [...db.payments, ...pays] })
+  commit({ ...db, tenants: [...db.tenants, ...list], payments: [...db.payments, ...pays], charges: [...db.charges, ...extra] })
   return list
 }
 
-/** Owner edits (any field). */
-export function updateTenant(id, patch) {
+/** The month a rent change should normally start: this month, or next month if this one already has a payment. */
+export function rentChangeStart(t) {
+  const cur = periodOf(today())
+  const mine = db.payments.filter((p) => p.tenantId === t.id)
+  if (!mine.length) return periodOf(new Date(t.joinedOn + 'T00:00:00')) // nothing paid yet: a correction
+  let p = cur
+  while (mine.some((x) => x.period === p)) p = nextPeriod(p)
+  return p
+}
+
+/** Owner edits (any field). When the monthly amount changes, `rateFrom` says from which month; earlier months keep the old rent. */
+export function updateTenant(id, { rateFrom, ...patch }) {
   patch = clean({ ...patch })
   delete patch.passHash
   const before = db.tenants.find((x) => x.id === id)
-  const merged = { ...before, ...patch }
+  let merged = { ...before, ...patch }
   if (merged.active) assertTenant(merged)
+  if (monthlyDue(before) !== monthlyDue(merged)) patch.rates = changeRate(before, merged, isPeriod(rateFrom) ? rateFrom : rentChangeStart(before))
+  if (['roomId', 'bed', 'houseId', 'active'].some((k) => k in patch)) {
+    const placed = placeInBed(merged)
+    Object.assign(patch, { roomId: placed.roomId, bed: placed.bed, room: placed.room })
+  }
+  merged = { ...merged, ...patch }
   patchCol('tenants', (a) => a.map((t) => (t.id === id ? merged : t)))
   remote(async () => {
     const withFiles = await uploadFiles(before.ownerId, id, patch)
@@ -510,24 +604,83 @@ export async function deleteTenant(id) {
     tenants: db.tenants.filter((x) => x.id !== id),
     payments: db.payments.filter((p) => p.tenantId !== id),
     reminders: db.reminders.filter((x) => x.tenantId !== id),
+    charges: db.charges.filter((x) => x.tenantId !== id),
   })
 }
 
-export const moveOut = (id) => updateTenant(id, { active: false, movedOutOn: isoDay(new Date()) })
-
-/* ---------- payments & reminders ---------- */
-export function markPaid(tenantId, period, amount, method = 'UPI', paidOn) {
-  const t = db.tenants.find((x) => x.id === tenantId)
-  const p = {
-    id: uid(), tenantId, ownerId: t?.ownerId, period, amount: Number(amount) || 0, method,
-    paidOn: paidOn || isoDay(new Date()), at: paidOn ? new Date(paidOn).getTime() : Date.now(),
+/**
+ * Move someone out on `date`. Their bed is freed and unpaid rent stays on record until it's settled.
+ * `settle` ({dues, deductions, reason, method, done}) records the deposit settlement; done = money has changed hands.
+ */
+export function moveOut(id, { date, settle } = {}) {
+  const t = db.tenants.find((x) => x.id === id)
+  const day = date || isoDay(today())
+  if (day < t.joinedOn) throw new Error('The leaving date is before they moved in.')
+  updateTenant(id, { active: false, movedOutOn: day, leavingOn: '', ...settlePatch(t, settle) })
+}
+function settlePatch(t, settle) {
+  if (!settle) return {}
+  const n = settlement({ deposit: t.deposit, dues: settle.dues, deductions: settle.deductions })
+  return {
+    settlement: { ...n, reason: text(settle.reason, 200), method: settle.method || '' },
+    settledOn: settle.done ? isoDay(today()) : null,
   }
-  patchCol('payments', (a) => [...a.filter((x) => !(x.tenantId === tenantId && x.period === period)), p])
-  remote(() => sb.from('payments').upsert(
-    { id: p.id, tenant_id: tenantId, owner_id: p.ownerId, period, amount: p.amount, method, paid_on: p.paidOn },
-    { onConflict: 'tenant_id,period' },
-  ))
-  return p
+}
+export function settleMoveOut(id, settle) {
+  updateTenant(id, settlePatch(db.tenants.find((x) => x.id === id), settle))
+}
+/** Undo a move-out. If it was already settled, they start afresh from today. */
+export function moveBackIn(id) {
+  const t = db.tenants.find((x) => x.id === id)
+  updateTenant(id, { active: true, movedOutOn: null, settledOn: null, settlement: null, ...(t.settledOn ? { joinedOn: isoDay(today()) } : {}) })
+}
+
+/* ---------- payments, charges & reminders ---------- */
+/**
+ * Record money received. It clears the oldest balance first; anything extra is an advance on the next months.
+ * With `writeOff`, whatever is still owed today is forgiven instead of staying due.
+ * Returns the rows created (for undo).
+ */
+export function recordPayment(tenantId, { amount, method = 'UPI', paidOn, writeOff = false, only }) {
+  const t = db.tenants.find((x) => x.id === tenantId)
+  const total = Math.round(Number(amount) || 0)
+  if (total < 0 || total > 100000000) throw new Error('Check the amount.')
+  const shares = only ? [{ period: only, amount: total, left: 0 }] : allocate(t, db.payments, db.charges, total)
+  const day = paidOn || isoDay(today())
+  const row = (period, amt, waived) => ({ id: uid(), tenantId, ownerId: t.ownerId, period, amount: amt, waived, method: amt ? method : 'Written off', paidOn: day, at: paidOn && paidOn !== isoDay(today()) ? new Date(paidOn).getTime() : Date.now() })
+  const rows = shares.map((x) => row(x.period, x.amount, 0))
+  if (writeOff) {
+    for (const m of unpaidMonths(t, db.payments.filter((p) => p.tenantId === tenantId), db.charges.filter((c) => c.tenantId === tenantId))) {
+      const got = rows.find((x) => x.period === m.period)
+      const left = m.balance - (got?.amount || 0)
+      if (left <= 0) continue
+      if (got) got.waived = left
+      else rows.push(row(m.period, 0, left))
+    }
+  }
+  if (!rows.length) throw new Error('Enter the amount received.')
+  patchCol('payments', (a) => [...a, ...rows])
+  remote(() => sb.from('payments').insert(rows.map(payTo)))
+  return rows
+}
+/** Put money that was written off back on the resident's dues. */
+export function restoreWaived(tenantId, period) {
+  const ids = db.payments.filter((p) => p.tenantId === tenantId && p.period === period && p.waived).map((p) => p.id)
+  patchCol('payments', (a) => a.map((p) => (ids.includes(p.id) ? { ...p, waived: 0 } : p)))
+  remote(() => sb.from('payments').update({ waived: 0 }).in('id', ids))
+}
+export function addCharge(tenantId, { label, amount, dueOn }) {
+  const t = db.tenants.find((x) => x.id === tenantId)
+  const c = { id: uid(), tenantId, ownerId: t.ownerId, label: text(label, 80), amount: Math.round(Number(amount) || 0), dueOn: dueOn || isoDay(today()) }
+  if (!c.label) throw new Error('Say what the charge is for.')
+  if (!(c.amount > 0 && c.amount <= 10000000)) throw new Error('Enter an amount above 0.')
+  patchCol('charges', (a) => [...a, c])
+  remote(() => sb.from('charges').insert(chargeTo(c)))
+  return c
+}
+export function deleteCharge(id) {
+  patchCol('charges', (a) => a.filter((c) => c.id !== id))
+  remote(() => sb.from('charges').delete().eq('id', id))
 }
 export function undoPayment(id) {
   patchCol('payments', (a) => a.filter((p) => p.id !== id))
@@ -539,87 +692,6 @@ export function logReminder(tenantId, period, channel) {
   const r = { id: uid(), tenantId, period, channel, at: Date.now() }
   patchCol('reminders', (a) => [...a, r])
   remote(() => sb.from('reminders').insert({ id: r.id, tenant_id: tenantId, owner_id: t.ownerId, period, channel }))
-}
-
-/* ---------- rent engine ---------- */
-/** What a resident pays each month: rent, plus maintenance if it's charged monthly. */
-export const monthlyDue = (t) => (t.rent || 0) + (t.maintenanceMonthly ? t.maintenance || 0 : 0)
-export const today = () => {
-  const d = new Date()
-  d.setHours(0, 0, 0, 0)
-  return d
-}
-export const periodOf = (d) => `${d.getFullYear()}-${pad(d.getMonth() + 1)}`
-export function dueDateFor(t, period) {
-  const [y, m] = period.split('-').map(Number)
-  const dim = new Date(y, m, 0).getDate()
-  return new Date(y, m - 1, Math.min(t.dueDay, dim))
-}
-export const nextPeriod = (p) => {
-  let [y, m] = p.split('-').map(Number)
-  m++
-  if (m > 12) { m = 1; y++ }
-  return `${y}-${pad(m)}`
-}
-const DAY = 864e5
-
-/**
- * Where a resident stands right now.
- * status: 'pending' | 'overdue' | 'today' | 'soon' | 'paid' | 'scheduled' | 'left'
- */
-export function rentState(t, payments, remindDays = 3) {
-  if (!t.active) return { status: 'left', amount: 0, unpaid: [] }
-  if (t.status === 'pending') return { status: 'pending', amount: 0, unpaid: [] }
-  const now = today()
-  const cur = periodOf(now)
-  const mine = payments.filter((p) => p.tenantId === t.id)
-  const paid = new Set(mine.map((p) => p.period))
-  const joined = new Date(t.joinedOn + 'T00:00:00')
-
-  // Every month since move-in whose due date has arrived and has no payment.
-  const unpaid = []
-  let p = periodOf(joined)
-  while (p <= cur) {
-    const dd = dueDateFor(t, p)
-    if (dd >= joined && dd <= now && !paid.has(p)) unpaid.push(p)
-    p = nextPeriod(p)
-  }
-  const overdue = unpaid.filter((x) => dueDateFor(t, x) < now)
-  const curDue = dueDateFor(t, cur)
-  const curPaid = paid.has(cur)
-  const daysToCur = Math.round((curDue - now) / DAY)
-
-  let status, period, due
-  if (overdue.length) {
-    status = 'overdue'
-    period = overdue[0]
-    due = dueDateFor(t, period)
-  } else if (!curPaid && daysToCur === 0 && curDue >= joined) {
-    status = 'today'; period = cur; due = curDue
-  } else if (!curPaid && daysToCur > 0 && curDue >= joined) {
-    status = daysToCur <= remindDays ? 'soon' : 'scheduled'
-    period = cur; due = curDue
-  } else {
-    // This month is settled (or wasn't billable yet) → the next due date is what's coming.
-    period = nextPeriod(cur)
-    due = dueDateFor(t, period)
-    while (due < joined) { period = nextPeriod(period); due = dueDateFor(t, period) }
-    const d = Math.round((due - now) / DAY)
-    status = curPaid ? 'paid' : d <= remindDays ? 'soon' : 'scheduled'
-  }
-  const months = status === 'overdue' ? unpaid.length : status === 'paid' || status === 'scheduled' ? 0 : 1
-  return {
-    status,
-    period,
-    due,
-    days: Math.round((due - now) / DAY), // negative = late
-    unpaid,
-    // The months a payment made right now would cover.
-    payFor: unpaid.length ? unpaid : [period],
-    months,
-    amount: months * monthlyDue(t),
-    lastPayment: [...mine].sort((a, b) => b.at - a.at)[0],
-  }
 }
 
 /* ---------- backup ---------- */
@@ -636,6 +708,8 @@ export function exportOwner(ownerId) {
     houses, tenants,
     payments: db.payments.filter((p) => ids.has(p.tenantId)),
     reminders: db.reminders.filter((r) => ids.has(r.tenantId)),
+    charges: db.charges.filter((c) => ids.has(c.tenantId)),
+    rooms: db.rooms.filter((r) => r.ownerId === ownerId),
   }
 }
 export function importOwner(ownerId, data) {
@@ -649,6 +723,8 @@ export function importOwner(ownerId, data) {
     tenants: keep('tenants', data.tenants.map(fix)),
     payments: keep('payments', data.payments),
     reminders: keep('reminders', data.reminders),
+    charges: keep('charges', data.charges),
+    rooms: keep('rooms', (data.rooms || []).map(fix)),
   })
 }
 
@@ -685,9 +761,17 @@ export async function seedDemo() {
     })
     let p = periodOf(new Date(t.joinedOn))
     const cur = periodOf(now)
-    while (p < cur) { markPaid(t.id, p, rent, 'UPI', isoDay(dueDateFor(t, p))); p = nextPeriod(p) }
-    if (name === 'Sneha Kulkarni') markPaid(t.id, cur, rent)
+    while (p < cur) {
+      if (dueDateFor(t, p) >= new Date(t.joinedOn + 'T00:00:00')) recordPayment(t.id, { amount: rent, only: p, paidOn: isoDay(dueDateFor(t, p)) })
+      p = nextPeriod(p)
+    }
+    if (name === 'Sneha Kulkarni') recordPayment(t.id, { amount: rent, only: cur })
     if (name === 'Karan Gill') undoPayment(db.payments.filter((x) => x.tenantId === t.id).sort((a, b) => b.period.localeCompare(a.period))[0].id)
+  }
+  for (const h of [h1, h2]) {
+    const here = db.tenants.filter((t) => t.houseId === h.id)
+    const rooms = await addRooms(h.id, [...suggestRooms(here).map((r) => ({ name: r.name, beds: 2 })), { name: h === h1 ? '203' : 'B3', beds: 3 }])
+    for (const t of here) assignBed(t.id, rooms.find((r) => r.name === t.room).id, 1)
   }
   setSession({ role: 'owner', id: o.id })
 }

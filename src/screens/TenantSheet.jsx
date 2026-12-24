@@ -1,14 +1,17 @@
 import { useEffect, useRef, useState } from 'react'
 import { motion } from 'framer-motion'
 import {
-  Phone, MessageCircle, Mail, Bell, Check, FileText, Pencil, LogOut, ShieldCheck, Copy, Undo2, X, Send, Wallet, Trash2,
+  Phone, MessageCircle, Mail, Bell, Check, FileText, Pencil, LogOut, ShieldCheck, Copy, Undo2, X, Send, Wallet, Trash2, Plus,
 } from 'lucide-react'
 import {
-  addTenant, updateTenant, deleteTenant, moveOut, markPaid, undoPayment, logReminder, periodOf, today, isoDay, monthlyDue, billableMonths, settleUpTo,
+  addTenant, updateTenant, deleteTenant, moveBackIn, recordPayment, restoreWaived, addCharge, deleteCharge, undoPayment, logReminder, periodOf, nextPeriod, today, isoDay,
+  monthlyDue, monthSum, allocate, rentChangeStart, billableMonths, settleUpTo,
 } from '../store'
 import { inr, monthName, fmtDate, ordinal, buildMessage, whatsappUrl, mailUrl, subjectFor, waNumber } from '../reminders'
 import { Sheet, Avatar, Chip, Field, PhotoPick, DocPick, Lightbox, Segmented, useToast, listParent, listItem } from '../ui'
 import { useOwner, ago } from './Owner'
+import { BedField } from './Beds'
+import { MoveOutSheet } from './MoveOut'
 
 export const ID_TYPES = ['Aadhaar', 'PAN', 'Passport', 'Driving licence', 'Voter ID', 'College / office ID', 'Other']
 
@@ -24,10 +27,12 @@ export async function openDoc(doc, setLightbox) {
 
 /* ---------------- resident detail ---------------- */
 export function TenantSheet({ id, onClose }) {
-  const { tenants, states, houseOf, payments, remind, pay, lastReminder } = useOwner()
+  const { tenants, states, houseOf, payments, charges, remind, pay, lastReminder } = useOwner()
   const toast = useToast()
   const [lightbox, setLightbox] = useState(null)
   const [editing, setEditing] = useState(false)
+  const [leaving, setLeaving] = useState(false)
+  const [charging, setCharging] = useState(false)
   const t = tenants.find((x) => x.id === id)
   const live = t && states[t.id]
   // Remember the last resident + rent state so the sheet can animate closed even after they're deleted.
@@ -39,17 +44,14 @@ export function TenantSheet({ id, onClose }) {
 
   // Month-by-month history since move-in (latest first, last 12).
   const history = []
-  if (tt && tt.active) {
+  const mineCharges = tt ? charges.filter((c) => c.tenantId === tt.id) : []
+  if (tt && s) {
     const mine = payments.filter((p) => p.tenantId === tt.id)
-    const start = new Date(tt.joinedOn + 'T00:00:00')
-    const cur = periodOf(today())
-    let y = start.getFullYear(), m = start.getMonth()
-    while (true) {
-      const p = `${y}-${String(m + 1).padStart(2, '0')}`
-      if (p > cur) break
-      history.unshift({ period: p, pay: mine.find((x) => x.period === p), late: s.unpaid.includes(p) })
-      m++
-      if (m > 11) { m = 0; y++ }
+    const cur = periodOf(tt.active || !tt.movedOutOn ? today() : new Date(tt.movedOutOn + 'T00:00:00'))
+    const last = [cur, ...mine.map((p) => p.period)].sort().pop() // show advances too
+    for (let p = tt.joinedOn.slice(0, 7); p <= last; p = nextPeriod(p)) {
+      const sum = monthSum(tt, p, mine, mineCharges)
+      history.unshift({ ...sum, pays: mine.filter((x) => x.period === p), extras: mineCharges.filter((c) => c.dueOn.slice(0, 7) === p), late: s.unpaid.includes(p) })
     }
   }
   const needs = s && ['overdue', 'today', 'soon'].includes(s.status)
@@ -61,15 +63,13 @@ export function TenantSheet({ id, onClose }) {
         footer={tt && (tt.active ? (
           <>
             <button className="btn" onClick={() => setEditing(true)}><Pencil size={15} /> Edit details</button>
-            <button className="btn ghost danger-text" onClick={() => {
-              if (confirm(`Mark ${tt.name} as moved out? Their records stay in “Moved out”.`)) { moveOut(tt.id); onClose(); toast(`${tt.name} moved out`) }
-            }}><LogOut size={15} /> Move out</button>
+            <button className="btn ghost danger-text" onClick={() => setLeaving(true)}><LogOut size={15} /> Move out</button>
           </>
         ) : (
           <>
             <button className="btn" onClick={() => {
               try {
-                updateTenant(tt.id, { active: true, movedOutOn: null })
+                moveBackIn(tt.id)
                 toast(`${tt.name} moved back in`)
               } catch (x) {
                 toast(x.message + ' Edit their details first.', { tone: 'danger' })
@@ -112,22 +112,37 @@ export function TenantSheet({ id, onClose }) {
               <motion.div variants={listItem} className={'rent-card ' + s.status}>
                 <div>
                   <p className="stat-label">{needs ? (s.status === 'overdue' ? 'Overdue' : 'Due') : 'Rent'}</p>
-                  <p className="rent-amt">{inr(needs ? s.amount : monthlyDue(tt))}</p>
+                  <p className="rent-amt">{inr(needs ? s.amount : s.next || monthlyDue(tt))}</p>
                   <p className="small">
                     {s.status === 'overdue' && `Since ${fmtDate(s.due)} · ${-s.days} days late${s.months > 1 ? ` · ${s.months} months` : ''}`}
                     {s.status === 'today' && 'Due today'}
+                    {s.partPaid && ' · part paid'}
                     {s.status === 'soon' && `Due ${fmtDate(s.due, { weekday: 'short', day: 'numeric', month: 'short' })}`}
                     {s.status === 'paid' && `${monthName(periodOf(today()), true)} paid · next due ${fmtDate(s.due)}`}
                     {s.status === 'scheduled' && `Next due ${fmtDate(s.due)}`}
                   </p>
                   {r && <p className="small muted">Last reminded {ago(r.at)} via {r.channel}</p>}
                 </div>
-                {needs && (
-                  <div className="rent-card-actions">
-                    <button className="btn" onClick={() => remind(tt.id)}><Bell size={15} /> Remind</button>
-                    <button className="btn primary" onClick={() => pay(tt.id)}><Wallet size={15} /> Record payment</button>
-                  </div>
-                )}
+                <div className="rent-card-actions">
+                  {needs ? <button className="btn" onClick={() => remind(tt.id)}><Bell size={15} /> Remind</button> : null}
+                  <button className="btn" onClick={() => setCharging(true)}><Plus size={15} /> Add charge</button>
+                  <button className={'btn' + (needs ? ' primary' : '')} onClick={() => pay(tt.id)}><Wallet size={15} /> {needs ? 'Record payment' : 'Record advance'}</button>
+                </div>
+              </motion.div>
+            )}
+            {!tt.active && (
+              <motion.div variants={listItem} className={'rent-card ' + (tt.settledOn ? 'paid' : 'today')}>
+                <div>
+                  <p className="stat-label">{tt.settledOn ? 'Settled' : 'Deposit to settle'}</p>
+                  {tt.settlement ? (
+                    <>
+                      <p className="rent-amt">{inr(tt.settlement.owes || tt.settlement.refund)}</p>
+                      <p className="small">{tt.settlement.owes ? (tt.settledOn ? 'received from resident' : 'still owed by resident') : tt.settledOn ? 'refunded' : 'to refund'}{tt.settledOn && tt.settlement.method ? ` · ${tt.settlement.method} · ${fmtDate(tt.settledOn)}` : ''}</p>
+                      <p className="small muted">Deposit {inr(tt.settlement.deposit)} − dues {inr(tt.settlement.dues)} − deductions {inr(tt.settlement.deductions)}{tt.settlement.reason ? ` (${tt.settlement.reason})` : ''}</p>
+                    </>
+                  ) : <p className="small">Moved out{tt.movedOutOn ? ` on ${fmtDate(tt.movedOutOn)}` : ''}</p>}
+                </div>
+                {!tt.settledOn && <div className="rent-card-actions"><button className="btn primary" onClick={() => setLeaving(true)}><Wallet size={15} /> Settle now</button></div>}
               </motion.div>
             )}
 
@@ -139,6 +154,7 @@ export function TenantSheet({ id, onClose }) {
               <Info label="Deposit" value={tt.deposit ? inr(tt.deposit) : '—'} />
               <Info label="Maintenance" value={tt.maintenance ? `${inr(tt.maintenance)} ${tt.maintenanceMonthly ? 'every month' : 'one-time'}` : '—'} />
               <Info label="Moved in" value={tt.joinedOn ? fmtDate(tt.joinedOn, { day: 'numeric', month: 'short', year: 'numeric' }) : '—'} />
+              {tt.leavingOn && tt.active && <Info label="Leaving on" value={fmtDate(tt.leavingOn, { day: 'numeric', month: 'short', year: 'numeric' })} />}
               <Info label="Occupation" value={tt.occupation} />
               <Info label="Reminders via" value={{ whatsapp: 'WhatsApp', email: 'Email', both: 'WhatsApp + Email' }[tt.channel]} />
               <Info label="Emergency contact" value={tt.emergencyName ? `${tt.emergencyName}${tt.emergencyPhone ? ' · ' + tt.emergencyPhone : ''}` : ''} wide />
@@ -162,22 +178,9 @@ export function TenantSheet({ id, onClose }) {
             {history.length > 0 && (
               <motion.div variants={listItem}>
                 <h4 className="sub-head">Payment history</h4>
-                {s?.unpaid?.length > 1 && <CatchUp t={tt} unpaid={s.unpaid} />}
+                {tt.active && s?.unpaid?.length > 1 && <CatchUp t={tt} unpaid={s.unpaid} />}
                 <div className="history">
-                  {history.slice(0, 12).map(({ period, pay, late }) => (
-                    <div key={period} className={'hist ' + (pay ? 'paid' : late ? 'late' : 'open')}>
-                      <span className="hist-dot">{pay ? <Check size={13} /> : null}</span>
-                      <div>
-                        <strong>{monthName(period)}</strong>
-                        <small>{pay ? `${inr(pay.amount)} · ${pay.method} · ${fmtDate(pay.paidOn)}` : late ? 'Not paid' : 'Not due yet'}</small>
-                      </div>
-                      {pay ? (
-                        <button className="btn xs ghost" onClick={() => { undoPayment(pay.id); toast(`${monthName(period, true)} marked unpaid`) }}><Undo2 size={13} /> Undo</button>
-                      ) : (
-                        <button className="btn xs" onClick={() => { markPaid(tt.id, period, monthlyDue(tt)); toast(`${monthName(period, true)} marked paid`, { tone: 'ok' }) }}><Check size={13} /> Paid</button>
-                      )}
-                    </div>
-                  ))}
+                  {history.slice(0, 12).map((m) => <Month key={m.period} m={m} t={tt} />)}
                 </div>
               </motion.div>
             )}
@@ -185,8 +188,85 @@ export function TenantSheet({ id, onClose }) {
         )}
       </Sheet>
       <Lightbox src={lightbox?.src} type={lightbox?.type} onClose={() => setLightbox(null)} />
+      <MoveOutSheet tenant={tt} open={leaving} onClose={() => setLeaving(false)} />
+      <ChargeSheet tenant={tt} open={charging} onClose={() => setCharging(false)} />
       {tt && <TenantFormSheet open={editing} onClose={() => setEditing(false)} tenant={tt} houseId={tt.houseId} />}
     </>
+  )
+}
+
+/** One month in the payment history: what was charged, each payment, and what's left. */
+function Month({ m, t }) {
+  const toast = useToast()
+  const { period, charge, paid, waived, balance, pays, extras, late } = m
+  const full = charge > 0 && balance === 0
+  const label = !charge && !paid
+    ? 'Nothing to pay'
+    : balance && paid ? `${inr(paid)} of ${inr(charge)} · ${inr(balance)} ${late ? 'still due' : 'to come'}`
+    : balance ? `${inr(balance)} ${late ? 'not paid' : 'not due yet'}`
+    : `${inr(paid)} received`
+  return (
+    <div className={'hist ' + (full ? 'paid' : late ? 'late' : 'open')}>
+      <span className="hist-dot">{full ? <Check size={13} /> : null}</span>
+      <div>
+        <strong>{monthName(period)}</strong>
+        <small>{label}</small>
+        {pays.filter((p) => p.amount > 0).map((p) => (
+          <span key={p.id} className="hist-line">
+            {inr(p.amount)} · {p.method} · {fmtDate(p.paidOn)}
+            <button className="link" onClick={() => { undoPayment(p.id); toast(`${inr(p.amount)} for ${monthName(period, true)} removed`) }}>Undo</button>
+          </span>
+        ))}
+        {extras.map((c) => (
+          <span key={c.id} className="hist-line">
+            + {inr(c.amount)} {c.label}
+            <button className="link" onClick={() => { deleteCharge(c.id); toast(`${c.label} removed`) }}>Remove</button>
+          </span>
+        ))}
+        {waived > 0 && (
+          <span className="hist-line">
+            {inr(waived)} not collected
+            <button className="link" onClick={() => { restoreWaived(t.id, period); toast(`${inr(waived)} is back on the dues`) }}>Still owed</button>
+          </span>
+        )}
+      </div>
+      {t.active && balance > 0 && (
+        <button className="btn xs" onClick={() => {
+          const made = recordPayment(t.id, { amount: balance, only: period })
+          toast(`${inr(balance)} for ${monthName(period, true)} marked paid`, { tone: 'ok', action: { label: 'Undo', run: () => made.forEach((p) => undoPayment(p.id)) } })
+        }}><Check size={13} /> Paid</button>
+      )}
+    </div>
+  )
+}
+
+/** An extra, one-time amount: electricity, a lost key, one-time maintenance… */
+function ChargeSheet({ tenant, open, onClose }) {
+  const toast = useToast()
+  const [f, setF] = useState({ label: '', amount: '' })
+  useEffect(() => { if (open) setF({ label: '', amount: '' }) }, [open])
+  return (
+    <Sheet open={open} onClose={onClose} title="Add a charge" subtitle={tenant && `${tenant.name} · added to what they owe today`} size="sm">
+      <form className="stack" onSubmit={(e) => {
+        e.preventDefault()
+        try {
+          const c = addCharge(tenant.id, f)
+          toast(`${inr(c.amount)} added for ${c.label}`, { tone: 'ok', action: { label: 'Undo', run: () => deleteCharge(c.id) } })
+          onClose()
+        } catch (x) {
+          toast(x.message, { tone: 'danger' })
+        }
+      }}>
+        <div className="month-chips">
+          {['Electricity', 'Maintenance', 'Lost key', 'Repair'].map((x) => (
+            <button type="button" key={x} className={'month-chip' + (f.label === x ? ' on' : '')} onClick={() => setF({ ...f, label: x })}>{x}</button>
+          ))}
+        </div>
+        <Field label="What for?" value={f.label} maxLength={80} required onChange={(e) => setF({ ...f, label: e.target.value })} />
+        <Field label="Amount (₹)" type="number" min="1" inputMode="numeric" required value={f.amount} onChange={(e) => setF({ ...f, amount: e.target.value })} />
+        <button className="btn primary lg"><Plus size={17} /> Add charge</button>
+      </form>
+    </Sheet>
   )
 }
 
@@ -243,16 +323,16 @@ function Info({ label, value, wide }) {
 }
 
 /* ---------------- add / edit resident ---------------- */
-export function TenantFormSheet({ open, onClose, tenant, houseId }) {
+export function TenantFormSheet({ open, onClose, tenant, houseId, start }) {
   const { owner, houses } = useOwner()
   const toast = useToast()
   const nameRef = useRef()
-  const blank = { name: '', phone: '', email: '', room: '', rent: '', deposit: '', maintenance: '', maintenanceMonthly: false, dueDay: 5, joinedOn: isoDay(new Date()), occupation: '', emergencyName: '', emergencyPhone: '', idType: 'Aadhaar', channel: 'whatsapp', notes: '', photo: '', idDoc: null, houseId, paidUpTo: '' }
+  const blank = { name: '', phone: '', email: '', room: '', rent: '', deposit: '', maintenance: '', maintenanceMonthly: false, dueDay: 5, joinedOn: isoDay(new Date()), occupation: '', emergencyName: '', emergencyPhone: '', idType: 'Aadhaar', channel: 'whatsapp', notes: '', photo: '', idDoc: null, houseId, paidUpTo: '', roomId: null, bed: null, leavingOn: '', ...start }
   const [f, setF] = useState(blank)
   const [added, setAdded] = useState(0)
   useEffect(() => {
     if (!open) return
-    setF(tenant ? { ...blank, ...tenant } : blank)
+    setF(tenant ? { ...blank, ...tenant, rateFrom: rentChangeStart(tenant) } : blank)
     setAdded(0)
   }, [open]) // eslint-disable-line react-hooks/exhaustive-deps
   const set = (k) => (e) => setF((x) => ({ ...x, [k]: e?.target ? e.target.value : e }))
@@ -264,6 +344,12 @@ export function TenantFormSheet({ open, onClose, tenant, houseId }) {
   useEffect(() => {
     if (f.paidUpTo && !months.includes(f.paidUpTo)) setF((x) => ({ ...x, paidUpTo: '' }))
   }, [f.joinedOn, f.dueDay]) // eslint-disable-line react-hooks/exhaustive-deps
+
+  // Rent changed? Ask from which month, so months already gone keep the old rent.
+  const newDue = monthlyDue({ rent: Number(f.rent) || 0, maintenance: Number(f.maintenance) || 0, maintenanceMonthly: f.maintenanceMonthly })
+  const rentChanged = tenant && newDue !== monthlyDue(tenant)
+  const fromMonths = []
+  if (rentChanged) for (let p = tenant.joinedOn.slice(0, 7), end = [nextPeriod(nextPeriod(periodOf(today()))), f.rateFrom].sort().pop(); p <= end; p = nextPeriod(p)) fromMonths.push(p)
 
   const submit = (e) => {
     e.preventDefault()
@@ -281,7 +367,7 @@ export function TenantFormSheet({ open, onClose, tenant, houseId }) {
       if (!again) return onClose()
       // Keep the stay details (same house, rent, deposit, due day…) and clear the person.
       setF((x) => ({
-        ...x, name: '', phone: '', email: '', occupation: '', room: '', photo: '', idDoc: null,
+        ...x, name: '', phone: '', email: '', occupation: '', room: '', roomId: null, bed: null, photo: '', idDoc: null,
         emergencyName: '', emergencyPhone: '', notes: '',
       }))
       setAdded((n) => n + 1)
@@ -304,11 +390,11 @@ export function TenantFormSheet({ open, onClose, tenant, houseId }) {
         <h4 className="sub-head">Stay</h4>
         <div className="grid-3">
           <Field label="House">
-            <select value={f.houseId} onChange={set('houseId')}>
+            <select value={f.houseId} onChange={(e) => setF((x) => ({ ...x, houseId: e.target.value, roomId: null, bed: null }))}>
               {houses.map((h) => <option key={h.id} value={h.id}>{h.name}</option>)}
             </select>
           </Field>
-          <Field label="Room / bed" value={f.room} onChange={set('room')} placeholder="101-A" />
+          <BedField houseId={f.houseId} tenantId={tenant?.id} roomId={f.roomId} bed={f.bed} room={f.room} onText={set('room')} onPick={(roomId, bed) => setF((x) => ({ ...x, roomId, bed }))} />
           <Field label="Moved in *" type="date" value={f.joinedOn} onChange={set('joinedOn')} required />
           <Field label="Monthly rent (₹) *" type="number" min="1" value={f.rent} onChange={set('rent')} required />
           <Field label="Rent due on (day) *" type="number" min="1" max="30" value={f.dueDay} onChange={set('dueDay')} required hint="1–30. In shorter months, the last day." />
@@ -323,6 +409,19 @@ export function TenantFormSheet({ open, onClose, tenant, houseId }) {
         </div>
         {f.maintenanceMonthly && Number(f.maintenance) > 0 && (
           <p className="hint-box">Each month’s total due: {inr((Number(f.rent) || 0) + (Number(f.maintenance) || 0))} (rent + maintenance)</p>
+        )}
+        {rentChanged && (
+          <div className="paid-upto">
+            <Field label="New rent starts from" hint={`${inr(monthlyDue(tenant))} → ${inr(newDue)} a month. Earlier months keep the old amount.`}>
+              <select value={f.rateFrom} onChange={set('rateFrom')}>{fromMonths.map((p) => <option key={p} value={p}>{monthName(p)}</option>)}</select>
+            </Field>
+          </div>
+        )}
+        {!f.maintenanceMonthly && Number(f.maintenance) > 0 && (
+          <p className="hint-box">{tenant ? 'To charge something once, close this and tap “Add charge”.' : f.paidUpTo ? 'One-time maintenance is taken as already paid, because earlier months are.' : `${inr(f.maintenance)} is added once to what they owe from move-in.`}</p>
+        )}
+        {tenant?.active && (
+          <Field label="Leaving on (if they have given notice)" type="date" min={tenant.joinedOn} value={f.leavingOn || ''} onChange={set('leavingOn')} hint="Their bed shows as leaving soon. Tap Move out on the day." />
         )}
         {!tenant && months.length > 0 && (
           <div className="paid-upto">
@@ -391,7 +490,7 @@ export function ReminderSheet({ id, onClose }) {
   }
 
   return (
-    <Sheet open={!!t} onClose={onClose} title="Send a reminder" subtitle={t && `${t.name} · ${inr(states[t.id].amount || monthlyDue(t))}`} size="md">
+    <Sheet open={!!t} onClose={onClose} title="Send a reminder" subtitle={t && `${t.name} · ${inr(states[t.id].amount || states[t.id].next)}`} size="md">
       {t && (
         <div className="stack">
           <div className="wa-preview edit">
@@ -432,7 +531,7 @@ export function BulkRemindSheet({ group, onClose }) {
   const prefer = (t) => (t.channel === 'email' && t.email ? 'email' : 'whatsapp')
 
   return (
-    <Sheet open={!!group} onClose={onClose} title={group ? `Remind: ${group.title.toLowerCase()}` : ''} subtitle={group && `${list.length} resident${list.length === 1 ? '' : 's'} · ${inr(list.reduce((a, t) => a + (states[t.id].amount || t.rent), 0))} in total`} size="md"
+    <Sheet open={!!group} onClose={onClose} title={group ? `Remind: ${group.title.toLowerCase()}` : ''} subtitle={group && `${list.length} resident${list.length === 1 ? '' : 's'} · ${inr(list.reduce((a, t) => a + (states[t.id].amount || states[t.id].next), 0))} in total`} size="md"
       footer={group && (
         next ? (
           <button className="btn wa lg grow" onClick={() => send(next, prefer(next))}>
@@ -458,7 +557,7 @@ export function BulkRemindSheet({ group, onClose }) {
                   <Avatar name={t.name} src={t.photo} size={40} />
                   <div className="row-main">
                     <strong>{t.name}</strong>
-                    <small>{inr(st.amount || monthlyDue(t))} · {houseOf[t.houseId]?.name}{t.room ? ` · ${t.room}` : ''}</small>
+                    <small>{inr(st.amount || st.next)} · {houseOf[t.houseId]?.name}{t.room ? ` · ${t.room}` : ''}</small>
                     {did && <small className="row-due paid">Sent on {did === 'whatsapp' ? 'WhatsApp' : 'email'}</small>}
                   </div>
                   <div className="row-actions">
@@ -478,63 +577,65 @@ export function BulkRemindSheet({ group, onClose }) {
 /* ---------------- record a payment ---------------- */
 const METHODS = [['UPI', 'UPI'], ['Cash', 'Cash'], ['Bank transfer', 'Bank']]
 export function PaySheet({ id, onClose }) {
-  const { tenants, states } = useOwner()
+  const { tenants, states, payments, charges } = useOwner()
   const toast = useToast()
   const t = tenants.find((x) => x.id === id)
   const st = t && states[t.id]
-  // Unpaid months first; if nothing is unpaid, the next month (paying in advance).
-  const options = st ? (st.unpaid.length ? st.unpaid : [st.period]) : []
-  const [sel, setSel] = useState([])
   const [amount, setAmount] = useState('')
   const [method, setMethod] = useState('UPI')
   const [date, setDate] = useState(isoDay(new Date()))
+  const [rest, setRest] = useState('keep')
   useEffect(() => {
     if (!t) return
-    setSel(options)
-    setAmount(String(options.length * monthlyDue(t)))
+    setAmount(String(st.amount || st.next))
     setMethod('UPI')
     setDate(isoDay(new Date()))
+    setRest('keep')
   }, [id]) // eslint-disable-line react-hooks/exhaustive-deps
 
-  const toggle = (p) => {
-    const next = sel.includes(p) ? sel.filter((x) => x !== p) : [...sel, p].sort()
-    setSel(next)
-    setAmount(String(next.length * monthlyDue(t)))
-  }
+  const total = Number(amount) || 0
+  const shares = t ? allocate(t, payments, charges, total) : []
+  const short = t && st.unpaid.length ? Math.max(0, st.amount - total) : 0
+
   const submit = (e) => {
     e.preventDefault()
-    if (!sel.length) return toast('Pick at least one month.', { tone: 'danger' })
-    const total = Number(amount) || 0
-    const per = Math.round(total / sel.length)
-    const made = sel.map((p) => markPaid(t.id, p, per, method, date))
-    toast(`${inr(total)} from ${t.name.split(' ')[0]} recorded`, {
-      tone: 'ok',
-      action: { label: 'Undo', run: () => made.forEach((p) => undoPayment(p.id)) },
-    })
-    onClose()
+    try {
+      const made = recordPayment(t.id, { amount: total, method, paidOn: date, writeOff: short > 0 && rest === 'drop' })
+      toast(`${inr(total)} from ${t.name.split(' ')[0]} recorded${short && rest === 'keep' ? ` · ${inr(short)} still due` : ''}`, {
+        tone: 'ok',
+        ms: 6000,
+        action: { label: 'Undo', run: () => made.forEach((p) => undoPayment(p.id)) },
+      })
+      onClose()
+    } catch (x) {
+      toast(x.message, { tone: 'danger' })
+    }
   }
 
   return (
-    <Sheet open={!!t} onClose={onClose} title="Record payment" subtitle={t && `${t.name} · ${inr(monthlyDue(t))} a month`} size="sm">
+    <Sheet open={!!t} onClose={onClose} title="Record payment" subtitle={t && (st.amount ? `${t.name} · ${inr(st.amount)} due` : `${t.name} · nothing due now, this is an advance`)} size="sm">
       {t && (
         <form className="stack" onSubmit={submit}>
-          <div className="field">
-            <span className="field-label">For which month{options.length > 1 ? 's' : ''}?</span>
-            <div className="month-chips">
-              {options.map((p) => (
-                <button type="button" key={p} className={'month-chip' + (sel.includes(p) ? ' on' : '')} onClick={() => toggle(p)} aria-pressed={sel.includes(p)}>
-                  {sel.includes(p) && <Check size={14} />} {monthName(p)}
-                </button>
+          <Field label="Amount received (₹)" type="number" min="1" inputMode="numeric" value={amount} onChange={(e) => setAmount(e.target.value)} required />
+          {shares.length > 0 && (
+            <ul className="shares" aria-live="polite">
+              {shares.map((x) => (
+                <li key={x.period}><span>{monthName(x.period)}</span><strong>{inr(x.amount)}</strong><small className={x.left ? '' : 'ok'}>{x.left ? `${inr(x.left)} left` : 'cleared'}</small></li>
               ))}
+            </ul>
+          )}
+          {short > 0 && total > 0 && (
+            <div className="field">
+              <span className="field-label">The other {inr(short)}</span>
+              <Segmented id="pay-rest" value={rest} onChange={setRest} options={[['keep', 'Still due'], ['drop', 'Don’t collect']]} />
             </div>
-          </div>
-          <Field label="Amount received (₹)" type="number" min="0" inputMode="numeric" value={amount} onChange={(e) => setAmount(e.target.value)} required />
+          )}
           <div className="field">
             <span className="field-label">Paid by</span>
             <Segmented id="pay-method" value={method} onChange={setMethod} options={METHODS} />
           </div>
           <Field label="Date received" type="date" value={date} onChange={(e) => setDate(e.target.value)} required />
-          <button className="btn primary lg"><Check size={18} /> Mark as paid</button>
+          <button className="btn primary lg"><Check size={18} /> Record {inr(total)}</button>
         </form>
       )}
     </Sheet>

@@ -1,6 +1,9 @@
 // Supabase Edge Function: runs once a day (pg_cron) and sends rent reminders
 // automatically — email via Resend, WhatsApp via the Meta WhatsApp Cloud API.
 //
+// NOT SWITCHED ON. Before using it, port the balance rules from src/rent.js: this version still treats any
+// payment as closing the whole month and ignores part payments, rent changes and extra charges.
+//
 // Secrets (supabase secrets set ...):
 //   RESEND_API_KEY, REMINDER_FROM_EMAIL           e.g. "Nivas <rent@yourdomain.com>"
 //   WA_TOKEN, WA_PHONE_NUMBER_ID, WA_TEMPLATE      WhatsApp Cloud API (template must be approved by Meta)

@@ -5,7 +5,7 @@ import {
   MessageCircle, Mail, ShieldCheck, PartyPopper, UserPlus, BellRing, CalendarDays, KeyRound,
 } from 'lucide-react'
 import {
-  useDB, useSession, signOut, updateOwner, rentState, periodOf, today, exportOwner, importOwner, monthlyDue, changeOwnerPassword, cloud,
+  useDB, useSession, signOut, updateOwner, rentState, periodOf, today, exportOwner, importOwner, monthlyDue, monthSum, changeOwnerPassword, cloud,
 } from '../store'
 import { inr, monthName, fmtDate, DEFAULT_TEMPLATE, buildMessage } from '../reminders'
 import { Avatar, Chip, Field, Empty, AnimatedNumber, pageMotion, listParent, listItem, useToast, spring, ease } from '../ui'
@@ -14,6 +14,7 @@ import { Logo, APP_NAME } from './Auth'
 import { Houses, HouseDetail } from './Houses'
 import { TenantSheet, ReminderSheet, BulkRemindSheet, PaySheet, TenantFormSheet } from './TenantSheet'
 import { ImportButton } from './Import'
+import { bedNumbers } from './Beds'
 
 const Ctx = createContext(null)
 export const useOwner = () => useContext(Ctx)
@@ -38,16 +39,18 @@ export default function OwnerApp({ route }) {
   const [bulk, setBulk] = useState(null)
 
   const data = useMemo(() => {
-    if (!owner) return { houses: [], tenants: [], payments: [], states: {}, houseOf: {}, lastReminder: {} }
+    if (!owner) return { houses: [], tenants: [], payments: [], charges: [], rooms: [], states: {}, houseOf: {}, lastReminder: {} }
     const houses = db.houses.filter((h) => h.ownerId === owner.id)
     const tenants = db.tenants.filter((t) => t.ownerId === owner.id)
     const ids = new Set(tenants.map((t) => t.id))
     const payments = db.payments.filter((p) => ids.has(p.tenantId))
-    const states = Object.fromEntries(tenants.map((t) => [t.id, rentState(t, payments, owner.remindDays ?? 3)]))
+    const charges = db.charges.filter((c) => ids.has(c.tenantId))
+    const rooms = db.rooms.filter((x) => x.ownerId === owner.id)
+    const states = Object.fromEntries(tenants.map((t) => [t.id, rentState(t, payments, owner.remindDays ?? 3, charges)]))
     const houseOf = Object.fromEntries(houses.map((h) => [h.id, h]))
     const lastReminder = {}
     for (const r of db.reminders) if (ids.has(r.tenantId) && (!lastReminder[r.tenantId] || r.at > lastReminder[r.tenantId].at)) lastReminder[r.tenantId] = r
-    return { houses, tenants, payments, states, houseOf, lastReminder }
+    return { houses, tenants, payments, charges, rooms, states, houseOf, lastReminder }
   }, [db, owner])
 
   // One gentle nudge per visit when something needs attention.
@@ -159,10 +162,11 @@ export function ago(ts) {
 }
 
 function dueLine(s) {
-  if (s.status === 'overdue') return `${-s.days} day${s.days === -1 ? '' : 's'} late${s.months > 1 ? ` · ${s.months} months` : ''}`
-  if (s.status === 'today') return 'Due today'
+  if (s.status === 'left') return s.amount ? `Moved out · owes ${inr(s.amount)}` : 'Moved out'
+  const part = s.partPaid ? ' · part paid' : ''
+  if (s.status === 'overdue') return `${-s.days} day${s.days === -1 ? '' : 's'} late${s.months > 1 ? ` · ${s.months} months` : ''}${part}`
+  if (s.status === 'today') return 'Due today' + part
   if (s.status === 'paid') return `Next due ${fmtDate(s.due)}`
-  if (s.status === 'left') return 'Moved out'
   return `Due ${fmtDate(s.due)} · in ${s.days} day${s.days === 1 ? '' : 's'}`
 }
 
@@ -187,9 +191,10 @@ export function RentRow({ t, showHouse = true }) {
         </small>
       </div>
       <div className="row-side">
+        {!t.active && !t.settledOn && <Chip status="today">To settle</Chip>}
         {t.active && (
           <>
-            <span className="row-amt">{inr(needs ? s.amount : monthlyDue(t))}</span>
+            <span className="row-amt">{inr(needs ? s.amount : s.next || monthlyDue(t))}</span>
             {needs ? (
               <div className="row-actions">
                 <button className="icon-btn soft" title="Send reminder" aria-label="Send reminder" onClick={(e) => { e.stopPropagation(); remind(t.id) }}>
@@ -227,18 +232,20 @@ function Ring({ pct }) {
 }
 
 function Today() {
-  const { owner, tenants, states, payments, houses, bulkRemind, addResident } = useOwner()
+  const { owner, tenants, states, payments, charges, rooms, houses, bulkRemind, addResident } = useOwner()
   const cur = periodOf(today())
   const live = tenants.filter((t) => t.active)
   const billable = live.filter((t) => states[t.id].status !== 'scheduled' || states[t.id].period === cur)
-  const expected = billable.reduce((a, t) => a + monthlyDue(t), 0)
+  const expected = billable.reduce((a, t) => a + monthSum(t, cur, [], charges.filter((c) => c.tenantId === t.id)).charge, 0)
   const collected = payments.filter((p) => p.period === cur).reduce((a, p) => a + p.amount, 0)
   const by = (st) => live.filter((t) => states[t.id].status === st)
   const overdue = by('overdue').sort((a, b) => states[a.id].days - states[b.id].days)
   const dueToday = by('today')
   const soon = by('soon').sort((a, b) => states[a.id].days - states[b.id].days)
-  const recent = [...payments].sort((a, b) => b.at - a.at).slice(0, 5)
+  const recent = payments.filter((p) => p.amount > 0).sort((a, b) => b.at - a.at).slice(0, 5)
   const tById = Object.fromEntries(tenants.map((t) => [t.id, t]))
+  const toSettle = tenants.filter((t) => !t.active && !t.settledOn)
+  const freeBeds = houses.reduce((a, h) => a + bedNumbers(rooms, tenants, h.id).free, 0)
   const outstanding = [...overdue, ...dueToday].reduce((a, t) => a + states[t.id].amount, 0)
 
   return (
@@ -279,12 +286,12 @@ function Today() {
         <motion.div variants={listItem} className="stat tone-warn">
           <p className="stat-label">Due today</p>
           <p className="stat-big"><AnimatedNumber value={dueToday.length} /></p>
-          <p className="stat-sub">{dueToday.length ? inr(dueToday.reduce((a, t) => a + monthlyDue(t), 0)) : 'Nothing today'}</p>
+          <p className="stat-sub">{dueToday.length ? inr(dueToday.reduce((a, t) => a + states[t.id].amount, 0)) : 'Nothing today'}</p>
         </motion.div>
         <motion.div variants={listItem} className="stat">
           <p className="stat-label">Residents</p>
           <p className="stat-big"><AnimatedNumber value={live.length} /></p>
-          <p className="stat-sub">across {houses.length} house{houses.length === 1 ? '' : 's'}</p>
+          <p className="stat-sub">{rooms.length ? `${freeBeds} free bed${freeBeds === 1 ? '' : 's'}` : `across ${houses.length} house${houses.length === 1 ? '' : 's'}`}</p>
         </motion.div>
       </motion.section>
 
@@ -322,6 +329,13 @@ function Today() {
               </AnimatePresence>
             </motion.div>
           )}
+        </section>
+      )}
+
+      {toSettle.length > 0 && (
+        <section className="block">
+          <div className="block-head"><h2><Wallet size={18} /> Deposits to settle</h2></div>
+          <div className="list">{toSettle.map((t) => <RentRow key={t.id} t={t} />)}</div>
         </section>
       )}
 
@@ -397,11 +411,13 @@ const FILTERS = [
   ['all', 'All'],
   ['attention', 'Needs attention'],
   ['paid', 'Paid'],
+  ['written', 'Short payments'],
   ['docs', 'Missing photo/ID'],
   ['left', 'Moved out'],
 ]
 function People() {
-  const { tenants, states, houses, houseOf, addResident } = useOwner()
+  const { tenants, states, payments, houses, houseOf, addResident } = useOwner()
+  const written = new Set(payments.filter((p) => p.waived > 0).map((p) => p.tenantId))
   const [q, setQ] = useState('')
   const [f, setF] = useState('all')
   const [house, setHouse] = useState('all')
@@ -410,6 +426,7 @@ function People() {
     .filter((t) => {
       const st = states[t.id].status
       if (f === 'attention') return ['overdue', 'today', 'soon'].includes(st)
+      if (f === 'written') return written.has(t.id)
       if (f === 'paid') return st === 'paid'
       if (f === 'docs') return !(t.photoPath || t.photo) || !(t.idDocPath || t.idDoc)
       return true
@@ -437,6 +454,9 @@ function People() {
           </div>
         )}
       </header>
+      {f === 'written' && list.length > 0 && (
+        <p className="hint-box">A month was closed for {list.length === 1 ? 'this resident' : 'these residents'} with less than the full amount. Open each one and look at Payment history. If the rest is still owed, tap “Still owed”.</p>
+      )}
       {f === 'docs' && list.length > 0 && (
         <p className="hint-box">{list.length} resident{list.length === 1 ? ' is' : 's are'} missing a photo or ID proof. Open each one → Edit details → add them, e.g. by taking a photo of their ID.</p>
       )}

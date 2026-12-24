@@ -1325,3 +1325,62 @@ h3 { font-weight: 600; }
 .import-table.multi .it-row { grid-template-columns: 40px minmax(120px, 1.3fr) 160px 110px 64px 84px 40px 78px minmax(170px, 2fr); min-width: 990px; }
 .it-house { width: 100%; height: 34px; border-radius: 9px; border: 1px solid var(--line); background: var(--surface); padding: 0 8px; font-size: 0.84rem; }
 .it-house.empty { border-color: var(--danger); color: var(--danger); }
+
+/* ============ balances, settlement and the bed map ============ */
+.hist { align-items: flex-start; }
+.hist-line { display: flex; flex-wrap: wrap; align-items: center; column-gap: 10px; font-size: 0.82rem; color: var(--ink-2); }
+.hist-line .link { min-height: 32px; padding: 0 4px; font-size: 0.82rem; }
+.shares { list-style: none; margin: 0; padding: 4px 14px; border-radius: 12px; background: var(--surface-2); }
+.shares li { display: grid; grid-template-columns: 1fr auto 92px; gap: 10px; align-items: baseline; padding: 8px 0; font-variant-numeric: tabular-nums; }
+.shares li + li { border-top: 1px solid var(--line); }
+.shares small { text-align: right; color: var(--warn); font-weight: 600; }
+.shares small.ok { color: var(--ok); }
+.sums { margin: 0; font-variant-numeric: tabular-nums; }
+.sums div { display: flex; justify-content: space-between; gap: 12px; padding: 8px 0; }
+.sums dt { color: var(--ink-2); }
+.sums dd { margin: 0; font-weight: 600; }
+.sums .total { border-top: 1px solid var(--line); font-size: 1.1rem; }
+.sums .total dt { color: var(--ink); font-weight: 600; }
+.rent-card-actions { flex-wrap: wrap; }
+
+.bed-summary { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 6px; margin-bottom: 12px; color: var(--ink-2); }
+.bed-key { display: inline-flex; flex-wrap: wrap; align-items: center; gap: 6px; margin-left: auto; font-size: 0.8rem; color: var(--muted); }
+.bed-key i { width: 10px; height: 10px; margin-left: 8px; border-radius: 3px; }
+.k-free { background: var(--ok); }
+.k-taken { background: var(--muted); }
+.k-leaving { background: var(--accent-2); }
+.rooms { display: grid; gap: 12px; grid-template-columns: repeat(auto-fill, minmax(240px, 1fr)); align-items: start; }
+.room, .loose { padding: 10px 12px 12px; border-radius: var(--r); background: var(--surface); }
+.loose { margin-top: 12px; }
+.room-head { display: flex; align-items: center; justify-content: space-between; min-height: 40px; }
+.bed { display: flex; align-items: center; gap: 10px; width: 100%; min-height: 52px; margin-top: 6px; padding: 8px 10px; border: 1px solid transparent; border-radius: 12px; background: var(--surface-2); color: var(--ink); text-align: left; cursor: pointer; }
+.bed.free { border: 1px dashed var(--ok); background: var(--ok-soft); color: var(--ok); }
+.bed.leaving { background: var(--warn-soft); }
+.bed:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+.bed-plus { display: grid; place-items: center; width: 32px; height: 32px; flex: none; }
+.bed-text { display: flex; flex-direction: column; min-width: 0; flex: 1; font-weight: 600; }
+.bed-text > span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.bed-text small { font-weight: 400; color: var(--ink-2); }
+.bed.leaving small { color: var(--warn); }
+.bed-go { display: inline-flex; align-items: center; gap: 4px; flex: none; color: var(--accent); font-size: 0.84rem; }
+.room-line { display: flex; align-items: center; gap: 10px; padding: 8px 0; border-bottom: 1px solid var(--line); }
+.room-line > span:first-child { display: flex; flex-direction: column; flex: 1; min-width: 0; }
+.room-line small { color: var(--muted); }
+.room-line input { width: 68px; height: 44px; padding: 0 10px; border: 1px solid var(--line); border-radius: 10px; background: var(--surface); color: var(--ink); font: inherit; text-align: center; }
+.room-add { display: grid; gap: 12px; padding: 14px; border-radius: var(--r); background: var(--surface-2); }
+
+/* Phones: messages appear at the top, so they never cover the buttons and fields being used. */
+@media (max-width: 899px) {
+  .toasts { top: max(8px, env(safe-area-inset-top)); bottom: auto; }
+}
+.toasts { pointer-events: none; }
+.toasts .toast { pointer-events: none; }
+.toasts .toast button { pointer-events: auto; }
+
+/* Small phones: the Residents header and search row stay inside the screen. */
+@media (max-width: 599px) {
+  .page-head .btn-row { justify-content: flex-end; }
+  .page-head > * { min-width: 0; }
+  .toolbar { flex-wrap: wrap; }
+  .toolbar .search, .toolbar .select { flex: 1 1 100%; min-width: 0; max-width: 100%; }
+}
